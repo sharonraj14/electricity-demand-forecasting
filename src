@@ -1,1 +1,598 @@
+src/data_prep.py
 
+%%writefile src/data_prep.py
+from pathlib import Path
+import urllib.request
+import zipfile
+import warnings
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import pandas as pd
+from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
+from statsmodels.tsa.seasonal import seasonal_decompose
+from statsmodels.tsa.stattools import adfuller, kpss
+
+UCI_URL = (
+    "https://archive.ics.uci.edu/static/public/235/"
+    "individual+household+electric+power+consumption.zip"
+)
+
+
+def download_and_prepare_data(data_dir: Path) -> pd.DataFrame:
+    """Download UCI dataset if needed, parse timestamps, resample hourly, and interpolate."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    hourly_csv = data_dir / "hourly_power.csv"
+
+    if hourly_csv.exists():
+        print(f"Loading existing hourly dataset from {hourly_csv}")
+        df_hourly = pd.read_csv(hourly_csv, index_col="Datetime", parse_dates=True)
+        return df_hourly.asfreq("h")
+
+    raw_txt = data_dir / "household_power_consumption.txt"
+    zip_path = data_dir / "power_consumption.zip"
+
+    if not raw_txt.exists():
+        print("Downloading UCI Electric Power Consumption dataset...")
+        urllib.request.urlretrieve(UCI_URL, zip_path)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(data_dir)
+
+    print("Parsing raw minute-level data...")
+    df = pd.read_csv(
+        raw_txt,
+        sep=";",
+        na_values=["?", "nan"],
+        low_memory=False,
+    )
+    df["Datetime"] = pd.to_datetime(
+        df["Date"] + " " + df["Time"],
+        format="%d/%m/%Y %H:%M:%S",
+    )
+    df = df.set_index("Datetime").drop(columns=["Date", "Time"])
+    df = df.apply(pd.to_numeric, errors="coerce")
+
+    print(f"Minute-level shape: {df.shape} | Missing rows: {df['Global_active_power'].isna().sum()}")
+
+    df_hourly = df.resample("h").mean()
+    print(f"Hourly missing count before interpolation: {df_hourly['Global_active_power'].isna().sum()}")
+
+    df_hourly = df_hourly.interpolate(method="time").asfreq("h")
+    df_hourly.to_csv(hourly_csv)
+    print(f"Saved cleaned hourly data to {hourly_csv} | Shape: {df_hourly.shape}")
+    return df_hourly
+
+
+def run_eda_and_stationarity(df_hourly: pd.DataFrame, outputs_dir: Path) -> dict:
+    """Generate Part 1 EDA plots and run ADF & KPSS stationarity tests."""
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    series = df_hourly["Global_active_power"].dropna()
+
+    # 1. Full series & 1-week zoom-in
+    fig, axes = plt.subplots(2, 1, figsize=(14, 8))
+    series.plot(ax=axes[0], lw=0.5, color="steelblue")
+    axes[0].set_title("Hourly Global Active Power (2006–2010)")
+    axes[0].set_ylabel("kW")
+
+    series.iloc[-168:].plot(ax=axes[1], color="darkorange")
+    axes[1].set_title("1-Week Zoom-In (Last 168 Hours)")
+    axes[1].set_ylabel("kW")
+    plt.tight_layout()
+    plt.savefig(outputs_dir / "01_eda_timeseries.png", dpi=300)
+    plt.close()
+
+    # 2. Seasonal decomposition (last 14 days, daily period=24)
+    decomp = seasonal_decompose(series.iloc[-336:], model="additive", period=24)
+    fig = decomp.plot()
+    fig.set_size_inches(12, 8)
+    plt.tight_layout()
+    plt.savefig(outputs_dir / "01_seasonal_decomposition.png", dpi=300)
+    plt.close()
+
+    # 3. ACF & PACF (up to 72 lags)
+    fig, axes = plt.subplots(1, 2, figsize=(14, 4))
+    plot_acf(series, lags=72, ax=axes[0])
+    plot_pacf(series, lags=72, ax=axes[1], method="ywm")
+    plt.tight_layout()
+    plt.savefig(outputs_dir / "01_acf_pacf.png", dpi=300)
+    plt.close()
+
+    # 4. Stationarity tests
+    adf_stat, adf_p, _, _, adf_crit, _ = adfuller(series, autolag="AIC")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        kpss_stat, kpss_p, _, kpss_crit = kpss(series, regression="c", nlags="auto")
+
+    print(f"ADF Statistic: {adf_stat:.4f} | p-value: {adf_p:.4e}")
+    print(f"KPSS Statistic: {kpss_stat:.4f} | p-value: {kpss_p:.4f}")
+
+    return {
+        "adf_stat": adf_stat,
+        "adf_p": adf_p,
+        "adf_crit": adf_crit,
+        "kpss_stat": kpss_stat,
+        "kpss_p": kpss_p,
+        "kpss_crit": kpss_crit,
+    }
+
+************************************************************************************************************************************************************************
+%%writefile src/features.py
+import numpy as np
+import pandas as pd
+
+TIME_LAG_COLS = [
+    "hour", "dayofweek", "month", "is_weekend", "hour_sin", "hour_cos",
+    "gap_lag_24", "gap_lag_48", "gap_lag_72", "gap_lag_168",
+    "gap_roll_mean_24", "gap_roll_std_24", "gap_roll_mean_168",
+]
+
+LAGGED_EXOG_COLS = TIME_LAG_COLS + [
+    "Global_reactive_power_lag_24",
+    "Voltage_lag_24",
+    "Global_intensity_lag_24",
+]
+
+CONDITIONAL_EXOG_COLS = TIME_LAG_COLS + [
+    "Global_reactive_power",
+    "Voltage",
+    "Global_intensity",
+]
+
+
+def build_ml_features(df_hourly: pd.DataFrame) -> pd.DataFrame:
+    """Create calendar, cyclical, lag, rolling, and lagged exogenous features."""
+    feat = df_hourly.copy()
+
+    # Time-based features (known at forecast origin)
+    feat["hour"] = feat.index.hour
+    feat["dayofweek"] = feat.index.dayofweek
+    feat["month"] = feat.index.month
+    feat["is_weekend"] = (feat["dayofweek"] >= 5).astype(int)
+    feat["hour_sin"] = np.sin(2 * np.pi * feat["hour"] / 24)
+    feat["hour_cos"] = np.cos(2 * np.pi * feat["hour"] / 24)
+
+    # Target lags & rolling stats (>= 24h shift to avoid leakage for 24h forecast)
+    for lag in [24, 48, 72, 168]:
+        feat[f"gap_lag_{lag}"] = feat["Global_active_power"].shift(lag)
+
+    shifted = feat["Global_active_power"].shift(24)
+    feat["gap_roll_mean_24"] = shifted.rolling(24).mean()
+    feat["gap_roll_std_24"] = shifted.rolling(24).std()
+    feat["gap_roll_mean_168"] = shifted.rolling(168).mean()
+
+    # Lagged measured variables (known at forecast origin -> true forecast)
+    for col in ["Global_reactive_power", "Voltage", "Global_intensity"]:
+        feat[f"{col}_lag_24"] = feat[col].shift(24)
+
+    return feat.dropna()
+
+
+def build_sarimax_exog(df_hourly: pd.DataFrame) -> pd.DataFrame:
+    """Build exogenous features known at forecast origin for SARIMAX."""
+    exog = pd.DataFrame(index=df_hourly.index)
+    exog["is_weekend"] = (df_hourly.index.dayofweek >= 5).astype(float)
+    exog["hour_sin"] = np.sin(2 * np.pi * df_hourly.index.hour / 24)
+    exog["hour_cos"] = np.cos(2 * np.pi * df_hourly.index.hour / 24)
+    exog["Voltage_lag_24"] = df_hourly["Voltage"].shift(24)
+    exog["Global_intensity_lag_24"] = df_hourly["Global_intensity"].shift(24)
+    return exog.bfill()
+
+************************************************************************************************************************************************************************
+%%writefile src/models.py
+import warnings
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+import torch
+from chronos import ChronosPipeline
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+
+from evaluate import compute_metrics
+from features import TIME_LAG_COLS, LAGGED_EXOG_COLS, CONDITIONAL_EXOG_COLS, build_sarimax_exog
+
+
+def run_benchmarks(y: pd.Series, horizon: int = 24):
+    """Fit and evaluate Mean, Naive, Daily/Weekly Seasonal Naive, and Drift benchmarks."""
+    train = y.iloc[:-horizon]
+    test = y.iloc[-horizon:]
+
+    preds = {
+        "Mean": np.full(horizon, train.mean()),
+        "Naive": np.full(horizon, train.iloc[-1]),
+        "Daily Seasonal Naive": train.iloc[-24:].values,
+        "Weekly Seasonal Naive": train.iloc[-168:-168 + horizon].values,
+        "Drift": train.iloc[-1] + ((train.iloc[-1] - train.iloc[0]) / (len(train) - 1)) * np.arange(1, horizon + 1),
+    }
+
+    metrics = [compute_metrics(test.values, p, name) for name, p in preds.items()]
+    metrics_df = pd.DataFrame(metrics).sort_values("RMSE").reset_index(drop=True)
+
+    preds_df = pd.DataFrame({"Actual": test.values, **preds}, index=test.index)
+    return metrics_df, preds_df
+
+
+def run_sarimax(df_hourly: pd.DataFrame, horizon: int = 24, train_hours: int = 720):
+    """
+    Grid search SARIMA(p,d,q)(1,0,1,24) over p=[0..6], d=[0..2], q=[0..6] by AIC,
+    then compare plain SARIMA vs SARIMAX with justified exogenous variables.
+    """
+    warnings.filterwarnings("ignore")
+
+    y = df_hourly["Global_active_power"]
+    train_y = y.iloc[-(train_hours + horizon):-horizon]
+    test_y = y.iloc[-horizon:]
+
+    exog_all = build_sarimax_exog(df_hourly)
+    train_exog = exog_all.iloc[-(train_hours + horizon):-horizon].copy()
+    test_exog = exog_all.iloc[-horizon:].copy()
+
+    # Standardize continuous exogenous columns using training stats only
+    for col in ["Voltage_lag_24", "Global_intensity_lag_24"]:
+        mu, sd = train_exog[col].mean(), train_exog[col].std() + 1e-8
+        train_exog[col] = (train_exog[col] - mu) / sd
+        test_exog[col] = (test_exog[col] - mu) / sd
+
+    # 1. Required AIC grid search: p in [0..6], d in [0..2], q in [0..6]
+    best_aic = np.inf
+    best_order = (1, 0, 1)
+    grid_rows = []
+
+    print("Running SARIMA AIC grid search over p=[0..6], d=[0..2], q=[0..6]...")
+    for p in range(7):
+        for d in range(3):
+            for q in range(7):
+                try:
+                    mod = SARIMAX(
+                        train_y,
+                        order=(p, d, q),
+                        seasonal_order=(1, 0, 1, 24),
+                        enforce_stationarity=False,
+                        enforce_invertibility=False,
+                    )
+                    res = mod.fit(disp=False, maxiter=50)
+                    grid_rows.append({"p": p, "d": d, "q": q, "AIC": res.aic})
+                    if res.aic < best_aic:
+                        best_aic = res.aic
+                        best_order = (p, d, q)
+                except Exception:
+                    continue
+
+    grid_df = pd.DataFrame(grid_rows).sort_values("AIC").reset_index(drop=True)
+    print(f"Best order by AIC: {best_order} (AIC={best_aic:.2f})")
+
+    # 2. Fit best plain SARIMA
+    sarima_res = SARIMAX(
+        train_y,
+        order=best_order,
+        seasonal_order=(1, 0, 1, 24),
+        enforce_stationarity=False,
+        enforce_invertibility=False,
+    ).fit(disp=False)
+    sarima_fc = sarima_res.get_forecast(steps=horizon)
+    sarima_pred = sarima_fc.predicted_mean.values
+
+    # 3. Fit SARIMAX with exogenous variables
+    sarimax_res = SARIMAX(
+        train_y,
+        exog=train_exog,
+        order=best_order,
+        seasonal_order=(1, 0, 1, 24),
+        enforce_stationarity=False,
+        enforce_invertibility=False,
+    ).fit(disp=False)
+    sarimax_fc = sarimax_res.get_forecast(steps=horizon, exog=test_exog)
+    sarimax_pred = sarimax_fc.predicted_mean.values
+    sarimax_ci = sarimax_fc.conf_int(alpha=0.05)
+
+    metrics_df = pd.DataFrame([
+        compute_metrics(test_y.values, sarima_pred, f"SARIMA{best_order}"),
+        compute_metrics(test_y.values, sarimax_pred, f"SARIMAX{best_order} (+Exog)"),
+    ])
+
+    preds_df = pd.DataFrame({
+        "Actual": test_y.values,
+        "SARIMA": sarima_pred,
+        "SARIMAX": sarimax_pred,
+        "Lower_95": sarimax_ci.iloc[:, 0].values,
+        "Upper_95": sarimax_ci.iloc[:, 1].values,
+    }, index=test_y.index)
+
+    return metrics_df, preds_df, grid_df, sarimax_res.resid, best_order
+
+
+def run_ml_models(feat_df: pd.DataFrame, test_days: int = 14, horizon: int = 24):
+    """Train LightGBM models on train split, evaluate on last 14 days & final 24 hours."""
+    test_hours = test_days * 24
+    train_df = feat_df.iloc[:-test_hours]
+    test_df = feat_df.iloc[-test_hours:]
+    last_24h = test_df.iloc[-horizon:]
+
+    configs = [
+        ("LightGBM (Time + Lags)", TIME_LAG_COLS),
+        ("LightGBM (+ Lagged Exog)", LAGGED_EXOG_COLS),
+        ("LightGBM (+ Future Exog / Conditional)", CONDITIONAL_EXOG_COLS),
+    ]
+
+    metrics_rows = []
+    preds_map = {"Actual": last_24h["Global_active_power"].values}
+    true_model_importance = None
+
+    for label, cols in configs:
+        model = lgb.LGBMRegressor(
+            n_estimators=500,
+            learning_rate=0.05,
+            num_leaves=31,
+            random_state=42,
+            verbose=-1,
+        )
+        model.fit(train_df[cols], train_df["Global_active_power"])
+
+        pred_14d = model.predict(test_df[cols])
+        pred_24h = model.predict(last_24h[cols])
+
+        m_24h = compute_metrics(last_24h["Global_active_power"].values, pred_24h, label)
+        m_14d = compute_metrics(test_df["Global_active_power"].values, pred_14d, label)
+        m_24h["RMSE_14d"] = m_14d["RMSE"]
+        metrics_rows.append(m_24h)
+        preds_map[label] = pred_24h
+
+        if label == "LightGBM (+ Lagged Exog)":
+            true_model_importance = pd.Series(model.feature_importances_, index=cols).sort_values()
+
+    metrics_df = pd.DataFrame(metrics_rows)
+    preds_df = pd.DataFrame(preds_map, index=last_24h.index)
+    return metrics_df, preds_df, true_model_importance
+
+
+def run_chronos(y: pd.Series, horizon: int = 24, context_length: int = 512):
+    """Generate zero-shot 24-hour probabilistic forecast using Amazon Chronos."""
+    context = y.iloc[-(context_length + horizon):-horizon].values
+    test = y.iloc[-horizon:]
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    pipeline = ChronosPipeline.from_pretrained(
+        "amazon/chronos-t5-small",
+        device_map=device,
+        torch_dtype=torch.float32,
+    )
+
+    context_tensor = torch.tensor(context, dtype=torch.float32)
+    samples = pipeline.predict(context_tensor, prediction_length=horizon, num_samples=20)
+    low, median, high = np.quantile(samples[0].numpy(), [0.1, 0.5, 0.9], axis=0)
+
+    metrics_df = pd.DataFrame([compute_metrics(test.values, median, "Chronos-T5-Small")])
+    preds_df = pd.DataFrame({
+        "Actual": test.values,
+        "Chronos_Median": median,
+        "Chronos_P10": low,
+        "Chronos_P90": high,
+    }, index=test.index)
+
+    return metrics_df, preds_df
+
+************************************************************************************************************************************************************************
+%%writefile src/evaluate.py
+from pathlib import Path
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+from statsmodels.graphics.tsaplots import plot_acf
+
+
+def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray, model_name: str) -> dict:
+    """Compute RMSE, MAE, and sMAPE (%)."""
+    rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
+    mae = float(mean_absolute_error(y_true, y_pred))
+    smape = float(
+        100.0 * np.mean(2.0 * np.abs(y_pred - y_true) / (np.abs(y_true) + np.abs(y_pred) + 1e-8))
+    )
+    return {"Model": model_name, "RMSE": rmse, "MAE": mae, "sMAPE (%)": smape}
+
+
+def plot_benchmarks(preds_df: pd.DataFrame, outputs_dir: Path):
+    plt.figure(figsize=(12, 5))
+    plt.plot(preds_df.index, preds_df["Actual"], label="Actual", color="black", lw=2.2)
+    for col in preds_df.columns:
+        if col != "Actual":
+            plt.plot(preds_df.index, preds_df[col], "--", label=col, alpha=0.85)
+    plt.title("24-Hour Benchmark Forecasts vs Actual")
+    plt.ylabel("Global Active Power (kW)")
+    plt.xlabel("Timestamp")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(outputs_dir / "02_benchmark_forecasts.png", dpi=300)
+    plt.close()
+
+
+def plot_sarimax(preds_df: pd.DataFrame, residuals: pd.Series, order: tuple, outputs_dir: Path):
+    # Residual ACF + Distribution
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4))
+    plot_acf(residuals.dropna(), lags=48, ax=axes[0])
+    axes[0].set_title(f"SARIMAX{order} Residuals ACF")
+    residuals.plot(kind="hist", bins=40, density=True, ax=axes[1], color="steelblue", alpha=0.7)
+    residuals.plot(kind="kde", ax=axes[1], color="darkred")
+    axes[1].set_title(f"SARIMAX{order} Residuals Distribution")
+    plt.tight_layout()
+    plt.savefig(outputs_dir / "03_sarimax_residuals.png", dpi=300)
+    plt.close()
+
+    # 24h Forecast + 95% CI
+    plt.figure(figsize=(12, 5))
+    plt.plot(preds_df.index, preds_df["Actual"], label="Actual", color="black", lw=2)
+    plt.plot(preds_df.index, preds_df["SARIMA"], "--", label=f"SARIMA{order}", color="gray", lw=1.6)
+    plt.plot(preds_df.index, preds_df["SARIMAX"], label=f"SARIMAX{order} (+Exog)", color="royalblue", lw=2)
+    plt.fill_between(
+        preds_df.index, preds_df["Lower_95"], preds_df["Upper_95"],
+        color="royalblue", alpha=0.2, label="SARIMAX 95% CI"
+    )
+    plt.title("SARIMAX 24-Hour Forecast with 95% Confidence Interval")
+    plt.ylabel("Global Active Power (kW)")
+    plt.xlabel("Timestamp")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(outputs_dir / "03_sarimax_forecast.png", dpi=300)
+    plt.close()
+
+
+def plot_feature_importance(imp: pd.Series, outputs_dir: Path):
+    plt.figure(figsize=(10, 6))
+    imp.plot(kind="barh", color="teal")
+    plt.title("LightGBM Feature Importance (True Forecast Model)")
+    plt.xlabel("Importance (Split Count)")
+    plt.tight_layout()
+    plt.savefig(outputs_dir / "04_lgbm_feature_importance.png", dpi=300)
+    plt.close()
+
+
+def plot_all_models_and_diagnostics(
+    bench_preds: pd.DataFrame,
+    best_bench_name: str,
+    sarimax_preds: pd.DataFrame,
+    ml_preds: pd.DataFrame,
+    chronos_preds: pd.DataFrame,
+    outputs_dir: Path,
+):
+    idx = bench_preds.index
+    actual = bench_preds["Actual"].values
+
+    # 1. Combined 24-Hour Forecast Comparison
+    plt.figure(figsize=(13, 6))
+    plt.plot(idx, actual, label="Actual", color="black", lw=2.5)
+    plt.plot(idx, bench_preds[best_bench_name], "--", label=f"Best Benchmark ({best_bench_name})", alpha=0.85)
+    plt.plot(idx, sarimax_preds["SARIMAX"], label="SARIMAX (+Exog)", lw=1.8)
+    plt.plot(idx, ml_preds["LightGBM (+ Lagged Exog)"], label="LightGBM (Lagged Exog)", lw=1.8)
+    plt.plot(idx, chronos_preds["Chronos_Median"], label="Chronos-T5-Small", lw=1.8, color="purple")
+    plt.fill_between(
+        idx, chronos_preds["Chronos_P10"], chronos_preds["Chronos_P90"],
+        color="purple", alpha=0.15, label="Chronos 80% PI"
+    )
+    plt.title("All Models: 24-Hour Household Electricity Demand Forecast")
+    plt.ylabel("Global Active Power (kW)")
+    plt.xlabel("Timestamp")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(outputs_dir / "05_all_models_comparison.png", dpi=300)
+    plt.close()
+
+    # 2. Multi-Model Error Diagnostics (Hourly Residuals + Boxplot)
+    errors = pd.DataFrame({
+        best_bench_name: actual - bench_preds[best_bench_name].values,
+        "SARIMAX": actual - sarimax_preds["SARIMAX"].values,
+        "LightGBM (True)": actual - ml_preds["LightGBM (+ Lagged Exog)"].values,
+        "Chronos": actual - chronos_preds["Chronos_Median"].values,
+    }, index=idx)
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+    for col in errors.columns:
+        axes[0].plot(errors.index, errors[col], marker="o", ms=3, label=col)
+    axes[0].axhline(0, color="black", linestyle="--", lw=1)
+    axes[0].set_title("Hourly Forecast Errors (Actual - Predicted)")
+    axes[0].set_ylabel("Error (kW)")
+    axes[0].legend()
+
+    errors.plot(kind="box", ax=axes[1])
+    axes[1].axhline(0, color="black", linestyle="--", lw=1)
+    axes[1].set_title("Error Distribution Across Models")
+    axes[1].set_ylabel("Error (kW)")
+    plt.tight_layout()
+    plt.savefig(outputs_dir / "05_error_diagnostics.png", dpi=300)
+    plt.close()
+
+
+def build_master_table(
+    bench_metrics: pd.DataFrame,
+    sarimax_metrics: pd.DataFrame,
+    ml_metrics: pd.DataFrame,
+    chronos_metrics: pd.DataFrame,
+    outputs_dir: Path,
+) -> pd.DataFrame:
+    """Combine all metrics and compute % RMSE improvement over the strongest benchmark."""
+    cols = ["Model", "RMSE", "MAE", "sMAPE (%)"]
+    master = pd.concat(
+        [bench_metrics[cols], sarimax_metrics[cols], ml_metrics[cols], chronos_metrics[cols]],
+        ignore_index=True,
+    )
+    best_bench_rmse = bench_metrics["RMSE"].min()
+    master["RMSE Improvement vs Best Benchmark (%)"] = (
+        (best_bench_rmse - master["RMSE"]) / best_bench_rmse * 100.0
+    ).round(2)
+    master = master.sort_values("RMSE").reset_index(drop=True)
+    master.to_csv(outputs_dir / "05_master_comparison.csv", index=False)
+    return master
+
+************************************************************************************************************************************************************************
+%%writefile src/run_pipeline.py
+from pathlib import Path
+import sys
+
+# Ensure src/ imports work whether invoked from repo root or src/
+SRC_DIR = Path(__file__).resolve().parent
+ROOT_DIR = SRC_DIR.parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from data_prep import download_and_prepare_data, run_eda_and_stationarity
+from features import build_ml_features
+from models import run_benchmarks, run_sarimax, run_ml_models, run_chronos
+from evaluate import (
+    plot_benchmarks,
+    plot_sarimax,
+    plot_feature_importance,
+    plot_all_models_and_diagnostics,
+    build_master_table,
+)
+
+
+def main():
+    data_dir = ROOT_DIR / "data"
+    outputs_dir = ROOT_DIR / "outputs"
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+
+    print("=== PART 1: Data Preparation & EDA ===")
+    df_hourly = download_and_prepare_data(data_dir)
+    run_eda_and_stationarity(df_hourly, outputs_dir)
+
+    print("\n=== PARTS 2–3: Benchmark Models (24h Horizon) ===")
+    bench_metrics, bench_preds = run_benchmarks(df_hourly["Global_active_power"], horizon=24)
+    bench_metrics.to_csv(outputs_dir / "02_benchmark_metrics.csv", index=False)
+    plot_benchmarks(bench_preds, outputs_dir)
+    best_bench_name = bench_metrics.iloc[0]["Model"]
+    print(f"Strongest benchmark: {best_bench_name} (RMSE={bench_metrics.iloc[0]['RMSE']:.4f})")
+
+    print("\n=== PART 4: SARIMAX Modelling ===")
+    sarimax_metrics, sarimax_preds, sarimax_grid, resid, best_order = run_sarimax(
+        df_hourly, horizon=24, train_hours=720
+    )
+    sarimax_grid.to_csv(outputs_dir / "03_sarimax_grid.csv", index=False)
+    sarimax_metrics.to_csv(outputs_dir / "03_sarimax_metrics.csv", index=False)
+    plot_sarimax(sarimax_preds, resid, best_order, outputs_dir)
+
+    print("\n=== PARTS 5–6: Feature Engineering & LightGBM (14d Test / 24h Forecast) ===")
+    feat_df = build_ml_features(df_hourly)
+    ml_metrics, ml_preds, imp = run_ml_models(feat_df, test_days=14, horizon=24)
+    ml_metrics.to_csv(outputs_dir / "04_ml_metrics.csv", index=False)
+    plot_feature_importance(imp, outputs_dir)
+
+    print("\n=== PART 7: Foundation Model (Chronos-T5-Small) ===")
+    chronos_metrics, chronos_preds = run_chronos(df_hourly["Global_active_power"], horizon=24)
+    chronos_metrics.to_csv(outputs_dir / "05_chronos_metrics.csv", index=False)
+
+    print("\n=== PART 8: Master Evaluation & Error Diagnostics ===")
+    master_df = build_master_table(
+        bench_metrics, sarimax_metrics, ml_metrics, chronos_metrics, outputs_dir
+    )
+    plot_all_models_and_diagnostics(
+        bench_preds, best_bench_name, sarimax_preds, ml_preds, chronos_preds, outputs_dir
+    )
+
+    print("\n=== MASTER MODEL COMPARISON (24-HOUR HORIZON) ===")
+    print(master_df.to_string(index=False))
+    print(f"\nPipeline complete. All plots and tables saved to: {outputs_dir}")
+
+
+if __name__ == "__main__":
+    main()
